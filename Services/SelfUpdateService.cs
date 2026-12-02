@@ -58,73 +58,122 @@ public sealed class SelfUpdateService
 
     public async Task StartUpdateAsync(BoxMateUpdate update, Action<string> progress, CancellationToken cancellationToken = default)
     {
-        var appDirectory = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
-        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("BoxMate could not locate its executable.");
-        var executableName = Path.GetFileName(executable);
-        var staging = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "BoxMate", "Updates", update.Version + "-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(staging);
-        var archivePath = Path.Combine(staging, update.AssetName);
-        var extracted = Path.Combine(staging, "app");
-        Directory.CreateDirectory(extracted);
-
-        progress($"Downloading BoxMate {update.Version}...");
-        using (var response = await Client.GetAsync(update.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+        var attemptId = Guid.NewGuid();
+        var log = new SelfUpdateLog(attemptId);
+        var stage = "Create staging directory";
+        log.Begin(CurrentVersion, update.Version);
+        try
         {
-            response.EnsureSuccessStatusCode();
-            await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var output = File.Create(archivePath);
-            await input.CopyToAsync(output, cancellationToken);
+            log.Step(stage);
+            var appDirectory = Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+            var executable = Environment.ProcessPath ?? throw new InvalidOperationException("BoxMate could not locate its executable.");
+            var executableName = Path.GetFileName(executable);
+            var staging = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "BoxMate", "Updates", update.Version + "-" + attemptId.ToString("N"));
+            var archivePath = Path.Combine(staging, update.AssetName);
+            var extracted = Path.Combine(staging, "app");
+            Directory.CreateDirectory(extracted);
+
+            log.Step(stage = "Download archive");
+            progress($"Downloading BoxMate {update.Version}...");
+            using (var response = await Client.GetAsync(update.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            {
+                response.EnsureSuccessStatusCode();
+                await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var output = File.Create(archivePath);
+                await input.CopyToAsync(output, cancellationToken);
+            }
+
+            log.Step(stage = "Verify SHA-256");
+            await using (var stream = File.OpenRead(archivePath))
+            {
+                var actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                if (!actual.Equals(update.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The BoxMate update failed SHA-256 verification.");
+            }
+
+            log.Step(stage = "Extract archive");
+            progress("Preparing update...");
+            if (update.AssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                ZipFile.ExtractToDirectory(archivePath, extracted, true);
+            else
+            {
+                await using var archive = File.OpenRead(archivePath);
+                await using var gzip = new GZipStream(archive, CompressionMode.Decompress);
+                TarFile.ExtractToDirectory(gzip, extracted, true);
+            }
+
+            log.Step(stage = "Validate staged executable");
+            var stagedExecutable = Path.Combine(extracted, executableName);
+            if (!File.Exists(stagedExecutable)) throw new InvalidOperationException("The update archive does not contain the BoxMate executable.");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stagedExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+            log.Step(stage = "Launch detached updater");
+            var start = new ProcessStartInfo { FileName = stagedExecutable, UseShellExecute = false, WorkingDirectory = extracted };
+            start.ArgumentList.Add("--apply-update");
+            start.ArgumentList.Add(Environment.ProcessId.ToString());
+            start.ArgumentList.Add(extracted);
+            start.ArgumentList.Add(appDirectory);
+            start.ArgumentList.Add(executableName);
+            using var helper = Process.Start(start) ?? throw new InvalidOperationException("The BoxMate update helper could not start.");
         }
-        await using (var stream = File.OpenRead(archivePath))
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            var actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
-            if (!actual.Equals(update.Sha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The BoxMate update failed SHA-256 verification.");
+            log.Cancel(stage);
+            throw;
         }
-
-        progress("Preparing update...");
-        if (update.AssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-            ZipFile.ExtractToDirectory(archivePath, extracted, true);
-        else
+        catch (Exception error)
         {
-            await using var archive = File.OpenRead(archivePath);
-            await using var gzip = new GZipStream(archive, CompressionMode.Decompress);
-            TarFile.ExtractToDirectory(gzip, extracted, true);
+            log.Fail(stage, error);
+            throw new SelfUpdateException(log.ReadFailure() is { Interrupted: false } report
+                ? report
+                : new UpdateFailureReport(SelfUpdateLog.DescribeFailure(stage, error), false), error);
         }
-
-        var stagedExecutable = Path.Combine(extracted, executableName);
-        if (!File.Exists(stagedExecutable)) throw new InvalidOperationException("The update archive does not contain the BoxMate executable.");
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(stagedExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-
-        var start = new ProcessStartInfo { FileName = stagedExecutable, UseShellExecute = false, WorkingDirectory = extracted };
-        start.ArgumentList.Add("--apply-update");
-        start.ArgumentList.Add(Environment.ProcessId.ToString());
-        start.ArgumentList.Add(extracted);
-        start.ArgumentList.Add(appDirectory);
-        start.ArgumentList.Add(executableName);
-        _ = Process.Start(start) ?? throw new InvalidOperationException("The BoxMate update helper could not start.");
     }
 
-    public static void ApplyStagedUpdate(int parentProcessId, string sourceDirectory, string targetDirectory, string executableName)
+    public static bool ApplyStagedUpdate(int parentProcessId, string sourceDirectory, string targetDirectory, string executableName)
     {
-        try { Process.GetProcessById(parentProcessId).WaitForExit(120_000); }
-        catch (ArgumentException) { }
-        Directory.CreateDirectory(targetDirectory);
-        foreach (var source in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
+        var log = SelfUpdateLog.FromStaging(sourceDirectory);
+        var stage = "Wait for BoxMate to close";
+        try
         {
-            var relative = Path.GetRelativePath(sourceDirectory, source);
-            var destination = Path.Combine(targetDirectory, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(source, destination, true);
+            log.Step(stage);
+            try
+            {
+                using var parent = Process.GetProcessById(parentProcessId);
+                if (!parent.WaitForExit(120_000)) throw new TimeoutException();
+            }
+            catch (ArgumentException) { } // The old BoxMate process has already exited.
+
+            log.Step(stage = "Copy staged files");
+            Directory.CreateDirectory(targetDirectory);
+            foreach (var source in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
+            {
+                var relative = Path.GetRelativePath(sourceDirectory, source);
+                var destination = Path.Combine(targetDirectory, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(source, destination, true);
+            }
+
+            log.Step(stage = "Restart BoxMate");
+            var installedExecutable = Path.Combine(targetDirectory, executableName);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(installedExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            using var relaunched = Process.Start(new ProcessStartInfo
+            {
+                FileName = installedExecutable, WorkingDirectory = targetDirectory, UseShellExecute = true
+            }) ?? throw new InvalidOperationException("The updated BoxMate executable could not start.");
+            log.Complete();
+            return true;
         }
-        var installedExecutable = Path.Combine(targetDirectory, executableName);
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(installedExecutable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-        Process.Start(new ProcessStartInfo { FileName = installedExecutable, WorkingDirectory = targetDirectory, UseShellExecute = true });
+        catch (Exception error)
+        {
+            log.Fail(stage, error);
+            return false;
+        }
     }
 
     private static async Task<string> ReadChecksumAsync(string url, string assetName, CancellationToken cancellationToken)

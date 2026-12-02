@@ -14,6 +14,8 @@ When a manifest requires MelonLoader and it is missing, BoxMate downloads the la
 
 Every package card with a valid project repository includes a **README** button for documentation, controls, and setup notes. The header also links to the BOXROOM Modding Discord community.
 
+If a BoxMate self-update fails or is interrupted, use **Copy update report** and paste it into the bug-report channel in BOXROOM Modding Discord. Nothing is posted automatically. The report contains updater stages and error codes, not account tokens, URLs, or folder paths. If BoxMate cannot reopen, find the latest `update-*.log` under `%LOCALAPPDATA%\BoxMate\Logs` on Windows or under the per-user local application-data directory (`BoxMate/Logs`) on Linux.
+
 ## Linux and Steam Deck
 
 Download `BoxMate-linux-x64.tar.gz`, extract it, and run `BoxMate`. If necessary, make it executable first:

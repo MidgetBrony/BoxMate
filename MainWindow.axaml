@@ -150,8 +150,18 @@
       </Border>
     </Grid>
 
-    <Border x:Name="StatusBar" Grid.Row="2" Background="#151A24" Padding="24,12">
-      <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource MutedBrush}" />
-    </Border>
+    <StackPanel Grid.Row="2">
+      <Border x:Name="UpdateFailurePanel" IsVisible="False" Background="#351B24" Padding="24,8">
+        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+          <TextBlock x:Name="UpdateFailureText" Foreground="#FFB3BA" VerticalAlignment="Center" TextWrapping="Wrap" />
+          <Button Grid.Column="1" Content="Copy update report" Click="CopyUpdateReportButton_OnClick"
+                  ToolTip.Tip="Copy a report to paste in BOXROOM Modding Discord. Nothing is sent automatically." />
+          <Button Grid.Column="2" Content="Open Discord" Click="DiscordButton_OnClick" />
+        </Grid>
+      </Border>
+      <Border x:Name="StatusBar" Background="#151A24" Padding="24,12">
+        <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+      </Border>
+    </StackPanel>
   </Grid>
 </Window>

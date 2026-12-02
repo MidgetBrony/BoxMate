@@ -13,7 +13,7 @@ namespace BoxMate
         {
             if (args.Length == 5 && args[0] == "--apply-update" && int.TryParse(args[1], out var parentProcessId))
             {
-                Services.SelfUpdateService.ApplyStagedUpdate(parentProcessId, args[2], args[3], args[4]);
+                Environment.ExitCode = Services.SelfUpdateService.ApplyStagedUpdate(parentProcessId, args[2], args[3], args[4]) ? 0 : 1;
                 return;
             }
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

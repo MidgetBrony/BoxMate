@@ -26,6 +26,7 @@ public partial class MainWindow : Window
     private readonly SelfUpdateService _selfUpdateService = new();
     private string? _gitHubToken;
     private BoxMateUpdate? _availableUpdate;
+    private UpdateFailureReport? _updateFailureReport;
     private BoxMateSettings _settings = new();
     private IReadOnlyList<ResolvedPackage> _packages = [];
     private bool _renderingPackages;
@@ -55,6 +56,14 @@ public partial class MainWindow : Window
         UpdateMelonLoaderStatus();
         UpdateGitHubStatus();
         LinuxSetupPanel.IsVisible = OperatingSystem.IsLinux();
+        var previousUpdate = SelfUpdateLog.ReadLatestFailure();
+        if (previousUpdate?.Interrupted == true)
+        {
+            // The helper may still be recording success just after starting this instance.
+            await Task.Delay(750);
+            previousUpdate = SelfUpdateLog.ReadLatestFailure();
+        }
+        ShowUpdateFailure(previousUpdate);
         await CheckForBoxMateUpdateAsync();
         await RefreshManifestsAsync();
     }
@@ -356,12 +365,52 @@ public partial class MainWindow : Window
         if (_availableUpdate is null) return;
         await RunBusyAsync(async () =>
         {
-            await _selfUpdateService.StartUpdateAsync(_availableUpdate,
-                message => Avalonia.Threading.Dispatcher.UIThread.Post(() => SetStatus(message)));
+            ShowUpdateFailure(null);
+            try
+            {
+                await _selfUpdateService.StartUpdateAsync(_availableUpdate,
+                    message => Avalonia.Threading.Dispatcher.UIThread.Post(() => SetStatus(message)));
+            }
+            catch (SelfUpdateException error)
+            {
+                ShowUpdateFailure(error.Report);
+                SetStatus("BoxMate update failed. Copy the report for support.");
+                return;
+            }
             SetStatus("Update ready. Restarting BoxMate...");
             if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
                 desktop.Shutdown();
         });
+    }
+
+    private void ShowUpdateFailure(UpdateFailureReport? report)
+    {
+        _updateFailureReport = report;
+        UpdateFailureText.Text = report?.Interrupted == true
+            ? "The last BoxMate update did not finish."
+            : "A BoxMate update failed.";
+        UpdateFailurePanel.IsVisible = report is not null;
+    }
+
+    private async void CopyUpdateReportButton_OnClick(object? sender, RoutedEventArgs e)
+    {
+        if (_updateFailureReport is null) return;
+        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        if (clipboard is null)
+        {
+            SetStatus("Clipboard is unavailable. See BoxMate's local Logs folder for the updater log.");
+            return;
+        }
+
+        try
+        {
+            await clipboard.SetTextAsync(_updateFailureReport.ForDiscord());
+            SetStatus("Copied update report. Paste it into the bug-report channel in BOXROOM Modding Discord.");
+        }
+        catch (Exception)
+        {
+            SetStatus("Could not copy the update report. See BoxMate's local Logs folder.");
+        }
     }
 
     private async Task RefreshManifestsAsync()
