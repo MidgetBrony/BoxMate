@@ -153,8 +153,11 @@ public sealed class SelfUpdateService
             {
                 var relative = Path.GetRelativePath(sourceDirectory, source);
                 var destination = Path.Combine(targetDirectory, relative);
+                stage = relative.Equals(executableName, StringComparison.OrdinalIgnoreCase)
+                    ? "Copy BoxMate executable"
+                    : "Copy companion file";
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                File.Copy(source, destination, true);
+                CopyUpdateFile(source, destination);
             }
 
             log.Step(stage = "Restart BoxMate");
@@ -173,6 +176,26 @@ public sealed class SelfUpdateService
         {
             log.Fail(stage, error);
             return false;
+        }
+    }
+
+    private static void CopyUpdateFile(string source, string destination)
+    {
+        // Windows may still hold the closed app's executable or a companion DLL
+        // for a short time. Retry only sharing and lock violations, not denied access.
+        ReadOnlySpan<int> delays = [125, 250, 500, 1000, 1500, 2000, 3000];
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Copy(source, destination, overwrite: true);
+                return;
+            }
+            catch (IOException error) when (OperatingSystem.IsWindows() && attempt < delays.Length &&
+                error.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021))
+            {
+                Thread.Sleep(delays[attempt]);
+            }
         }
     }
 
